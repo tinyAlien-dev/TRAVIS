@@ -1,0 +1,4 @@
+groq_key.txt
+travis_settings.json
+model/
+__pycache__/
