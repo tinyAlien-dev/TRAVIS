@@ -1,4 +1,4 @@
-# Travis
+# Travis (Beta)
 A voice assistant for Windows.
 
 1. Install Python 3.
