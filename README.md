@@ -8,6 +8,7 @@ A voice assistant for Windows.
 5. Run: py travis.py
 6. Say "Hey Travis, open Travis" and paste your key in Settings.
 7. (optional) Open "Run" on windows and type in "shell:startup" and import Travis.py
+
 Note: after the wake word, question audio and text go to Groq.
 Screenshots go too when it looks at your screen.
 It can also click and open apps by voice.
