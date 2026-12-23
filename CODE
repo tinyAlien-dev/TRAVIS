@@ -18,8 +18,10 @@ Voice wake-word (works offline using Vosk + sounddevice):
   - Press Esc (while the full window is focused) or Ctrl+C to quit completely.
 """
 
+import array
 import base64
 import collections
+import colorsys
 import difflib
 import io
 import json
@@ -36,6 +38,7 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 import wave
+import zipfile
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
@@ -64,6 +67,8 @@ LOCAL_MODEL_DIR = SCRIPT_DIR / "model"
 BG_COLOR = "#121212"           # Near-black background
 ACCENT_COLOR = "#FFD60A"       # Yellow accent
 ACCENT_PRESSED = "#E5BF00"     # Slightly deeper yellow when pressed
+LIGHT_COLOR = "#FFF3A3"
+PALE_COLOR = "#FFF9D1"
 BUTTON_TEXT = "#000000"        # Black text on yellow buttons
 STATUS_COLOR = "#CCCCCC"       # Light gray text for the status line
 BUBBLE_TEXT_COLOR = "#FFFFFF"  # White text inside the dark caption box
@@ -76,13 +81,17 @@ WAKE_NAMES = {
     "tarvus",
     "tervis",
     "tarves",
+    "trevis",
+    "travers",
+    "travus",
 }
-WAKE_NAME_PATTERN = r"(?:travis|jarvis|tarvus|tervis|tarves|tar\s+vis)"
+WAKE_NAME_PATTERN = r"(?:travis|jarvis|tarvus|tervis|tarves|tar\s+vis|trevis|travers|travus)"
 WAKE_COOLDOWN_SECONDS = 2.0
 SILENCE_TIMEOUT_SECONDS = 8.0
 FOLLOW_UP_SECONDS = 8.0  # Stays awake this long after a question
 SLEEP_REQUEST = threading.Event()  # Lets the window tell the mic to go back to sleep
 ANSWER_DISPLAY_MS = 8000
+PAUSE_SECONDS = 0.8  # How long a pause means you finished talking
 QUIET_CLOSE_MS = 8000  # Close this long after you stop talking  # Keep AI answers visible long enough to read
 
 # Groq AI settings (uses Python's built-in urllib, so no extra installs).
@@ -101,8 +110,8 @@ SYSTEM_PROMPT = (
     "reply with Did you mean: and your best guess. "
     "If the user is asking you to DO something on the computer, even in loose words, reply "
     "only with CMD: followed by commands separated by commas. Allowed commands: open APP, "
-    "click THING, double click THING, move to THING, read screen, pause, next song, volume up, "
-    "volume down, mute. THING is anything visible: text, a color, or an object such as the cat. Example: "
+    "click THING, double click THING, move to THING, move up, move down, move left, move right, scroll up, scroll down, read screen, pause, next song, volume up, "
+    "volume down, volume to NUMBER, mute. THING is anything visible: text, a color, or an object such as the cat. Example: "
     "'its too loud' becomes CMD: volume down. Never use CMD for questions or for talk not "
     "meant for you. You can't do anything else on the computer, so never claim you did. "
     "You may overhear talk that isn't meant for you, like stream chatter or game "
@@ -140,9 +149,42 @@ def is_stop_phrase(text):
     return bool(re.fullmatch(pattern, text.strip().lower()))
 
 
+def hint_words():
+    """Names Whisper should expect, including your custom apps and auto-corrects."""
+    data = load_settings()
+    names = list(data.get("apps", {})) + list(data.get("fixes", {}).values())
+    return ("Travis, open Minecraft, click, scroll, move the cursor. "
+            "Streamlabs, OBS, Discord, Twitch, " + ", ".join(names))[:600]
+
+
+def boost_volume(sound):
+    """Turn up quiet recordings (16-bit audio) so words are clearer."""
+    samples = array.array("h", sound)
+    loudest = max((abs(v) for v in samples), default=0)
+    if not loudest:
+        return sound
+    gain = min(8.0, 28000 / loudest)
+    if gain <= 1:
+        return sound
+    return array.array("h", (int(v * gain) for v in samples)).tobytes()
+
+
+def is_clear_command(text):
+    """Short fixed commands the small model already gets right, so Whisper can skip them."""
+    clean = text.lower().strip(" .!?,")
+    if any(re.fullmatch(entry[0], clean) for entry in MEDIA_KEYS):
+        return True
+    if re.fullmatch(AGAIN_PATTERN, clean) or re.fullmatch(VOLUME_PATTERN, clean):
+        return True
+    direction = (r"(?:move(?: (?:the |my )?(?:mouse|cursor|curor|curser))?|scroll)"
+                 r"(?: a little| a bit| slightly| a lot| way)?(?: to the)? (?:up|down|left|right)"
+                 r"(?: a little| a bit| slightly| a lot| way)?")
+    return bool(re.fullmatch(direction, clean)) or is_stop_phrase(clean)
+
+
 def better_command(chunks, sample_rate, fallback):
     """Re-hear the question with Groq's Whisper (much more accurate than the small model)."""
-    if any(re.fullmatch(entry[0], fallback) for entry in MEDIA_KEYS):
+    if is_clear_command(fallback):
         return fallback  # Already clear, so skip the trip to Groq
     key = get_groq_key()
     if not key or not chunks:
@@ -152,11 +194,11 @@ def better_command(chunks, sample_rate, fallback):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(sample_rate)
-        wav.writeframes(b"".join(chunks))
+        wav.writeframes(boost_volume(b"".join(chunks)))
     edge = b"----TravisAudio"
     body = b""
     for name, value in (("model", b"whisper-large-v3-turbo"), ("language", b"en"),
-                        ("prompt", b"Travis, open Minecraft. Streamlabs, OBS, Discord, Twitch.")):
+                        ("prompt", hint_words().encode("utf-8"))):
         body += b"--" + edge + b'\r\nContent-Disposition: form-data; name="' + name.encode()
         body += b'"\r\n\r\n' + value + b"\r\n"
     body += (b"--" + edge + b'\r\nContent-Disposition: form-data; name="file"; '
@@ -216,29 +258,103 @@ CANCEL_TASK = threading.Event()  # Say "stop" to cancel a running task
 CLICK_PATTERN = r"(double |right )?(click|move)(?: (?:the |my )?(?:mouse|cursor|curor|curser))?(?: on| to| over)?(?: the)?(?: (.+?))?(?: button)?"
 
 
-def find_on_screen(name):
-    """Read the screen with Windows OCR and return the middle of the matching text."""
-    from PIL import Image, ImageGrab
+OCR_FIX = str.maketrans({"1": "l", "|": "l", "!": "l", "i": "l", "0": "o", "5": "s"})
+ORDINAL_WORDS = {"first": 1, "top": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+                 "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "last": -1, "bottom": -1}
+
+
+def ocr_key(text):
+    """Lowercase, with look-alike characters made the same, so OCR slips don't break a match."""
+    text = text.lower().replace("rn", "m").replace("vv", "w")
+    return "".join(ch for ch in text.translate(OCR_FIX) if ch.isalnum())
+
+
+def split_ordinal(name):
+    """'second play button' -> (2, 'play'). Returns (None, name) when nothing is left to find."""
+    words = name.split()
+    ordinal = None
+    if len(words) > 1 and words[0] in ORDINAL_WORDS:
+        ordinal = ORDINAL_WORDS[words[0]]
+        words = words[1:]
+    cleaned = re.sub(r"\s+(?:button|one|item|option|link|tab|icon)$", "", " ".join(words)).strip()
+    if not cleaned:
+        return None, name
+    return ordinal, cleaned
+
+
+def choose_spot(options, ordinal=None, by_size=False):
+    """Pick one (score, (x, y)) option: top-left by default, biggest if by_size, or the one asked for."""
+    if not options:
+        return None, 0
+    reading_order = sorted(options, key=lambda option: (option[1][1] // 12, option[1][0]))
+    if ordinal is None:
+        pick = max(options, key=lambda option: (option[0], -option[1][1], -option[1][0])) if by_size else reading_order[0]
+        return pick[1], len(options)
+    index = ordinal - 1 if ordinal > 0 else ordinal  # -1 means the last one
+    if -len(reading_order) <= index < len(reading_order):
+        return reading_order[index][1], len(options)
+    return None, len(options)
+
+
+def find_on_screen(name, ordinal=None):
+    """Read the screen with Windows OCR. Returns ((x, y) or None, how_many_matches)."""
+    from PIL import Image, ImageGrab, ImageOps
     import winocr
 
-    shot = ImageGrab.grab()
-    big = shot.resize((shot.width * 2, shot.height * 2), Image.NEAREST)  # Helps pixel fonts
-    want = name.replace(" ", "")
-    best, best_score = None, 0.75
-    for line in winocr.recognize_pil_sync(big, "en")["lines"]:
-        words = line["words"]
-        for start in range(len(words)):
-            for end in range(start + 1, len(words) + 1):
-                group = words[start:end]
-                seen = "".join(w["text"] for w in group).lower().strip(".,:!")
-                score = difflib.SequenceMatcher(None, want, seen).ratio()
-                if score > best_score:
+    shot = ImageGrab.grab().convert("RGB")
+    cap = 2600 / max(shot.size)  # Windows OCR refuses pictures much bigger than this
+    plain = (round(shot.width * min(1.0, cap)), round(shot.height * min(1.0, cap)))
+    bigger = (round(shot.width * min(2.0, cap)), round(shot.height * min(2.0, cap)))
+    want = ocr_key(name)
+    longest_run = name.count(" ") + 3  # Most words that could make up the name
+    min_score = 1.0 if len(want) <= 4 else 0.85  # Short words must match exactly
+
+    def gray_bigger():
+        return shot.convert("L").resize(bigger, Image.LANCZOS)
+
+    # Each pass reads a different kind of text. Each one has its own picture size,
+    # so the spot it finds can be turned back into real screen coordinates.
+    passes = (
+        (lambda: shot.resize(plain, Image.BILINEAR), plain),  # Normal text, fastest
+        (lambda: shot.resize(bigger, Image.NEAREST), bigger),  # Pixel fonts like Minecraft
+        (lambda: ImageOps.autocontrast(gray_bigger(), cutoff=2).convert("RGB"), bigger),  # Thin or fancy fonts
+        (lambda: ImageOps.invert(ImageOps.autocontrast(gray_bigger(), cutoff=2)).convert("RGB"), bigger),  # Light text on dark
+    )
+    for make, picture_size in passes:
+        scale = picture_size[0] / shot.width
+        try:
+            lines = winocr.recognize_pil_sync(make(), "en")["lines"]
+        except Exception as error:
+            print(f"Screen reading error: {error}")  # Skip this pass and try the next
+            continue
+        options = []  # (score, (x, y)) for each word group that looks like the name
+        for line in lines:
+            words = line["words"]
+            for start in range(len(words)):
+                for end in range(start + 1, min(len(words), start + longest_run) + 1):
+                    group = words[start:end]
+                    seen = ocr_key("".join(w["text"] for w in group))
+                    if not seen or abs(len(seen) - len(want)) > len(want) // 3 + 1:
+                        continue  # Too different in length to be the same text
+                    score = difflib.SequenceMatcher(None, want, seen).ratio()
+                    if score < min_score:
+                        continue
                     boxes = [w["bounding_rect"] for w in group]
                     left = min(b["x"] for b in boxes)
                     right = max(b["x"] + b["width"] for b in boxes)
                     middle = boxes[0]["y"] + boxes[0]["height"] / 2
-                    best, best_score = (int((left + right) / 4), int(middle / 2)), score
-    return best
+                    spot = (round((left + right) / 2 / scale), round(middle / scale))
+                    twin = next((i for i, (_, old) in enumerate(options)
+                                 if abs(old[0] - spot[0]) <= 6 and abs(old[1] - spot[1]) <= 6), None)
+                    if twin is None:
+                        options.append((score, spot))
+                    elif score > options[twin][0]:
+                        options[twin] = (score, spot)
+        if options:  # Found it on this pass, so skip the slower ones
+            best = max(score for score, _ in options)
+            close = [option for option in options if option[0] >= best - 0.05]
+            return choose_spot(close, ordinal)
+    return None, 0
 
 
 COLOR_HUES = {  # Hue ranges on a 0-255 scale
@@ -248,46 +364,47 @@ COLOR_HUES = {  # Hue ranges on a 0-255 scale
 COLOR_TARGET = r"(" + "|".join(COLOR_HUES) + r")(?: (?:box|button|square|circle|thing|one|block))?"
 
 
-def find_color(color, shot=None):
-    """Return the middle of the biggest patch of that color on screen."""
-    if shot is None:
-        from PIL import ImageGrab
-        shot = ImageGrab.grab()
-    small = shot.convert("RGB").resize((shot.width // 4, shot.height // 4)).convert("HSV")
-    width = small.width
+def find_color(color, ordinal=None):
+    """Find box-shaped patches of that color on screen. Returns ((x, y) or None, how_many)."""
+    from PIL import ImageGrab
+    shot = ImageGrab.grab().convert("RGB")
+    small = shot.resize((shot.width // 4, shot.height // 4)).convert("HSV")
+    width, height = small.size
     left = {
         (i % width, i // width)
         for i, (h, sat, val) in enumerate(small.getdata())
         if sat > 150 and val > 100 and any(a <= h <= b for a, b in COLOR_HUES[color])
     }
-    best = []
+    options = []  # (size score, (x, y)) for each patch that looks like a box
     while left:  # Group touching pixels into patches
         stack = [left.pop()]
-        patch = []
+        cells = []
         while stack:
             x, y = stack.pop()
-            patch.append((x, y))
+            cells.append((x, y))
             for near in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
                 if near in left:
                     left.remove(near)
                     stack.append(near)
-        if len(patch) > len(best):
-            best = patch
-    if len(best) < 12:
-        return None
-    xs, ys = [p[0] for p in best], [p[1] for p in best]
-    return (min(xs) + max(xs)) * 2 + 2, (min(ys) + max(ys)) * 2 + 2
+        if len(cells) < 12:
+            continue  # Too small to be a button or box
+        xs = [c[0] for c in cells]
+        ys = [c[1] for c in cells]
+        box_w, box_h = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+        fill = len(cells) / (box_w * box_h)  # A box fills its outline, stray bits don't
+        if fill < 0.55 or min(box_w, box_h) < 3 or box_w > 0.9 * width or box_h > 0.9 * height:
+            continue  # Thin lines, scattered bits, or a whole-screen background
+        spot = (round(2 * (min(xs) + max(xs)) + 1.5), round(2 * (min(ys) + max(ys)) + 1.5))
+        options.append((len(cells) * fill, spot))
+    return choose_spot(options, ordinal, by_size=True)
 
 
-VISION_MODEL = "qwen/qwen3.8-27b"
-LOOK_PATTERN = (r"(?:read|describe|look at)(?: my| the| this)?(?: screen| page)?|"
-                r"what(?:'s| is) (?:on|in) (?:my|the|this) screen|what do you see")
-
-
-def ask_about_screen(question):
+def ask_about_screen(question, box=None):
     """Send a screenshot of the main screen to Groq. Returns (answer, screen size)."""
     from PIL import ImageGrab
     shot = ImageGrab.grab().convert("RGB")
+    if box:
+        shot = shot.crop(box)
     size = shot.size
     shot.thumbnail((1600, 1600))
     jpeg = io.BytesIO()
@@ -308,20 +425,35 @@ def ask_about_screen(question):
 
 
 def find_by_sight(thing):
-    """Ask the vision AI where something is (like a cat or an icon)."""
-    try:
-        reply, (width, height) = ask_about_screen(
-            f"Find this on the screenshot: {thing}. Reply only with JSON like "
-            '{"x": 50, "y": 50}, the center as percentages of width and height. '
-            'If it is not there, reply {"x": -1, "y": -1}.')
-        point = json.loads(re.search(r"\{.*?\}", reply, re.DOTALL).group(0))
-        x, y = float(point["x"]), float(point["y"])
-    except Exception as error:
-        print(f"Vision error: {error}")
+    """Ask the vision AI where something is, then look again up close for a more exact spot."""
+    import ctypes
+
+    def look(box=None):
+        try:
+            reply, (width, height) = ask_about_screen(
+                f"Find this on the screenshot: {thing}. Reply only with JSON like "
+                '{"x": 50, "y": 50}, the center as percentages of width and height. '
+                "If there are several, pick the most obvious one. "
+                'If it is not there, reply {"x": -1, "y": -1}.', box)
+            point = json.loads(re.search(r"\{.*?\}", reply, re.DOTALL).group(0))
+            x, y = float(point["x"]), float(point["y"])
+        except Exception as error:
+            print(f"Vision error: {error}")
+            return None
+        if not (0 <= x <= 100 and 0 <= y <= 100):
+            return None
+        left, top = box[:2] if box else (0, 0)
+        return int(left + width * x / 100), int(top + height * y / 100)
+
+    first = look()
+    if first is None:
         return None
-    if not (0 <= x <= 100 and 0 <= y <= 100):
-        return None
-    return int(width * x / 100), int(height * y / 100)
+    user32 = ctypes.windll.user32
+    x, y = first
+    # Look again at a close-up crop, where the same picture gives a much finer spot
+    close = (max(x - 220, 0), max(y - 140, 0),
+             min(x + 220, user32.GetSystemMetrics(0)), min(y + 140, user32.GetSystemMetrics(1)))
+    return look(close) or first
 
 
 def glide_to(user32, spot):
@@ -329,16 +461,39 @@ def glide_to(user32, spot):
     from ctypes import byref, wintypes
     start = wintypes.POINT()
     user32.GetCursorPos(byref(start))
-    for step in range(1, 21):
-        part = step / 20
+    for step in range(1, 9):
+        part = step / 8
         ease = part * part * (3 - 2 * part)
         user32.SetCursorPos(int(start.x + (spot[0] - start.x) * ease),
                             int(start.y + (spot[1] - start.y) * ease))
-        time.sleep(0.01)
+        time.sleep(0.005)
+
+
+def place_cursor(user32, spot):
+    """Move the cursor to spot, then check it really landed there (within 3 px)."""
+    from ctypes import byref, wintypes
+    point = wintypes.POINT()
+    for _ in range(2):  # Try twice, in case something nudged it
+        user32.SetCursorPos(int(spot[0]), int(spot[1]))
+        time.sleep(0.03)
+        user32.GetCursorPos(byref(point))
+        if abs(point.x - spot[0]) <= 3 and abs(point.y - spot[1]) <= 3:
+            return True
+    return False
+
+
+def click_at_cursor(user32, kind):
+    """Click where the cursor is: left, right, or double."""
+    down, up = (0x0008, 0x0010) if kind == "right" else (0x0002, 0x0004)
+    for _ in range(2 if kind == "double" else 1):
+        user32.mouse_event(down, 0, 0, 0, 0)
+        time.sleep(0.05)
+        user32.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.05)
 
 
 def do_click(clean):
-    """Handle 'click', 'move to <thing>', 'double click <thing>' and so on."""
+    """Handle 'click', 'move to <thing>', 'double click <thing>' and 'click the second play'."""
     match = re.fullmatch(CLICK_PATTERN, clean)
     if not match:
         return None
@@ -347,25 +502,37 @@ def do_click(clean):
     import ctypes
     user32 = ctypes.windll.user32
     kind, action, name = (match.group(1) or "").strip(), match.group(2), match.group(3)
+    ordinal, note = None, ""
+    if name:
+        name = re.sub(r"^.*?\b(?:that says|that reads|labeled|called|named|with the words?) ", "", name)
+        ordinal, name = split_ordinal(name)
+    searching = bool(name) and name not in ("here", "that", "this", "it", "on it", "that one")
+    label = name if searching else "there"
 
-    if name and name not in ("here", "that", "this"):
+    if searching:
         if re.search(r"\b(delete|remove|buy|pay|purchase|uninstall|format)\b", name):
             return "Couldn't do it: that one's risky, click it yourself."
         try:
             user32.SetProcessDPIAware()  # So screenshot and mouse positions line up
-            spot = None
+            spot, count, tries = None, 0, 0
             give_up = time.monotonic() + 60  # Apps and games can take a while to load
-            tries = 0
+            color = re.fullmatch(COLOR_TARGET, name)
             while spot is None and time.monotonic() < give_up and not CANCEL_TASK.is_set():
-                color = re.fullmatch(COLOR_TARGET, name)
                 if color:
-                    spot = find_color(color.group(1))
+                    spot, count = find_color(color.group(1), ordinal)
                     break  # Colors are on screen now or not at all
-                spot = find_on_screen(name) or find_on_screen(name.replace(" world", ""))
+                spot, count = find_on_screen(name, ordinal)
+                base = name.replace(" world", "")
+                if spot is None and count == 0 and base != name:
+                    spot, count = find_on_screen(base, ordinal)
+                if spot is None and count:
+                    break  # Found some, just not that many, so waiting won't help
                 tries += 1
-                if spot is None and tries in (3, 12):  # Words not found, so look at the picture
+                if spot is None and tries in (1, 6):  # Not text, so ask the vision AI
                     spot = find_by_sight(name)
-                CANCEL_TASK.wait(1)
+                    count = 1 if spot else 0
+                if spot is None:
+                    CANCEL_TASK.wait(0.2)
         except ImportError:
             return "Couldn't look: run py -m pip install winocr pillow"
         except Exception as error:
@@ -374,9 +541,19 @@ def do_click(clean):
         if CANCEL_TASK.is_set():
             return "Couldn't finish: stopped."
         if spot is None:
+            if count:
+                return f"Only {count} {name} on screen, not enough for that one."
             return f"Couldn't find {name} on screen."
-        glide_to(user32, spot)
-        time.sleep(0.2)
+        if not place_cursor(user32, spot):
+            return "Couldn't put the cursor there, so I didn't click."
+        time.sleep(0.12)  # Give hover effects a moment before clicking
+        if count > 1:
+            if ordinal is None:
+                note = f" ({'biggest' if color else 'top one'} of {count})"
+            elif ordinal == -1:
+                note = f" (last one of {count})"
+            else:
+                note = f" (number {ordinal} of {count})"
         # Minecraft needs a double click to load a world from the list.
         title = ctypes.create_unicode_buffer(200)
         user32.GetWindowTextW(user32.GetForegroundWindow(), title, 200)
@@ -384,14 +561,130 @@ def do_click(clean):
             kind = "double"
 
     if action == "move":
-        return "Moved."
-    down, up = (0x0008, 0x0010) if kind == "right" else (0x0002, 0x0004)
-    for _ in range(2 if kind == "double" else 1):
-        user32.mouse_event(down, 0, 0, 0, 0)
-        time.sleep(0.05)
-        user32.mouse_event(up, 0, 0, 0, 0)
-        time.sleep(0.05)
-    return f"Clicked {name or 'there'}."
+        return f"Moved to {label}{note}." if searching else "Moved."
+    click_at_cursor(user32, kind)
+    return f"Clicked {label}{note}."
+
+
+def tint(color, amount):
+    """Mix a color with white (amount above 0) or black (below 0)."""
+    target = 255 if amount > 0 else 0
+    parts = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(c + (target - c) * abs(amount)):02X}" for c in parts)
+
+
+def set_accent(color):
+    """Change Travis's color. Returns {old color: new color} for repainting."""
+    global ACCENT_COLOR, ACCENT_PRESSED, LIGHT_COLOR, PALE_COLOR
+    old = (ACCENT_COLOR, ACCENT_PRESSED, LIGHT_COLOR, PALE_COLOR)
+    ACCENT_COLOR, ACCENT_PRESSED = color.upper(), tint(color, -0.12)
+    LIGHT_COLOR, PALE_COLOR = tint(color, 0.6), tint(color, 0.8)
+    new = (ACCENT_COLOR, ACCENT_PRESSED, LIGHT_COLOR, PALE_COLOR)
+    return {a.upper(): b for a, b in zip(old, new)}
+
+
+def repaint(widget, colors):
+    """Swap old colors for new ones on a widget and everything inside it."""
+    for option in ("bg", "fg", "activebackground", "activeforeground",
+                   "highlightcolor", "insertbackground"):
+        if option in widget.keys():
+            new = colors.get(str(widget.cget(option)).upper())
+            if new:
+                widget.configure(**{option: new})
+    if isinstance(widget, tk.Canvas):
+        for item in widget.find_all():
+            for option in ("fill", "outline"):
+                try:
+                    new = colors.get(widget.itemcget(item, option).upper())
+                except tk.TclError:
+                    continue
+                if new:
+                    widget.itemconfigure(item, **{option: new})
+    for child in widget.winfo_children():
+        repaint(child, colors)
+
+
+def wheel_color(x, y, radius):
+    """The color at a spot on the wheel, or None if outside it."""
+    dx, dy = x - radius, y - radius
+    distance = math.hypot(dx, dy)
+    if distance > radius:
+        return None
+    hue = (math.atan2(-dy, dx) / (2 * math.pi)) % 1
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.9 * distance / radius, 1.0)
+    return f"#{int(r * 255):02X}{int(g * 255):02X}{int(b * 255):02X}"
+
+
+AGAIN_PATTERN = (r"(?:(?:do (?:it|that) )?(?:again|one more time|once more)|"
+                 r"(?:a (?:little |bit )?)?more|keep going)(?: please)?")
+AFTER_COMMAND_MS = 6000  # How long he waits for "again" after doing something
+
+
+def list_mics():
+    """Names of the microphones Windows knows about."""
+    try:
+        import sounddevice as sd
+        return list(dict.fromkeys(d["name"] for d in sd.query_devices() if d["max_input_channels"] > 0))
+    except Exception:
+        return []
+
+
+def use_saved_mic():
+    """Switch to the mic picked in Settings, if it's still plugged in."""
+    wanted = load_settings().get("mic")
+    if not wanted:
+        return
+    try:
+        import sounddevice as sd
+        for number, device in enumerate(sd.query_devices()):
+            if device["name"] == wanted and device["max_input_channels"] > 0:
+                sd.default.device = (number, None)
+                return
+    except Exception as error:
+        print(f"Couldn't use the saved mic: {error}")
+
+
+SPEAKER_MODEL_DIR = SCRIPT_DIR / "spk-model"  # Vosk's speaker model goes here
+TEACH_VOICE = threading.Event()  # Set while Travis is learning your voice
+VOICE_LIMIT = 0.6  # Lower is stricter
+
+
+def voice_distance(a, b):
+    """How different two voice fingerprints are (0 means identical)."""
+    dot = sum(x * y for x, y in zip(a, b))
+    size = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    return 1 - dot / size if size else 1.0
+
+
+def download_voice_model():
+    """Download Vosk's speaker model (about 13 MB) into the spk-model folder."""
+    address = "https://alphacephei.com/vosk/models/vosk-model-spk-0.4.zip"
+    with tempfile.TemporaryDirectory(dir=SCRIPT_DIR) as folder:
+        zip_path = Path(folder) / "spk.zip"
+        with urllib.request.urlopen(address, timeout=60) as response:
+            zip_path.write_bytes(response.read())
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(folder)
+        (Path(folder) / "vosk-model-spk-0.4").rename(SPEAKER_MODEL_DIR)
+
+
+def is_my_voice(print_now):
+    """True if the lock is off, or this sounds like the saved voice."""
+    data = load_settings()
+    if not (data.get("voice_lock") and data.get("voiceprint") and SPEAKER_MODEL_DIR.is_dir()):
+        return True
+    if not print_now:
+        return False
+    return voice_distance(print_now, data["voiceprint"]) <= VOICE_LIMIT
+
+
+def apply_fixes(text):
+    """Apply the user's own auto-corrects from Settings, all in one pass."""
+    fixes = load_settings().get("fixes", {})
+    if not fixes or not text:
+        return text
+    words = "|".join(re.escape(w) for w in sorted(fixes, key=len, reverse=True))
+    return re.sub(rf"\b(?:{words})\b", lambda m: fixes[m.group(0).lower()], text, flags=re.IGNORECASE)
 
 
 def clean_command(text):
@@ -433,19 +726,74 @@ def move_to_other_monitor():
     return "Moved to your other monitor."
 
 
+VOLUME_PATTERN = (r"(?:(?:set|put|change|turn) )?(?:the |my )?volume (?:to |at )?"
+                  r"(\d{1,3})(?: ?percent| ?%)?")
+
+
+def set_volume(level):
+    """Set the Windows volume (0 to 100) using the volume keys (each press is 2)."""
+    if sys.platform != "win32":
+        return "Couldn't set volume: that only works on Windows."
+    import ctypes
+    level = max(0, min(100, level))
+    for code, presses in ((0xAE, 50), (0xAF, round(level / 2))):
+        for _ in range(presses):
+            ctypes.windll.user32.keybd_event(code, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(code, 0, 2, 0)
+    return f"Volume set to {level}."
+
+
+SIZE_WORDS = r"(?:a little|a bit|slightly|a lot|way|\d{1,4})"
+MOVE_RE = re.compile(
+    r"(?P<action>move|scroll)(?: (?:the |my )?(?:mouse|cursor|curor|curser))?"
+    r"(?: (?P<size1>" + SIZE_WORDS + r")(?: pixels?| px)?)?"
+    r"(?: to the| to)? (?P<way>up|down|left|right)"
+    r"(?: (?P<size2>" + SIZE_WORDS + r")(?: pixels?| px)?)?"
+)
+
+
+def amount_for(size, small, normal, large, cap):
+    """Turn 'a little', 'a lot', a number, or no size at all into pixels or notches."""
+    if not size:
+        return normal
+    if size in ("a little", "a bit", "slightly"):
+        return small
+    if size in ("a lot", "way"):
+        return large
+    return max(1, min(int(size), cap))
+
+
+def offset_point(current, way, pixels):
+    """Where the cursor ends up after moving some pixels in one direction."""
+    dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[way]
+    return current[0] + dx * pixels, current[1] + dy * pixels
+
+
 def move_by(clean):
-    """Handle 'move the cursor up/down/left/right' or to the other monitor."""
+    """Move the cursor an exact number of pixels, scroll, or jump to the other monitor."""
     if re.fullmatch(OTHER_MONITOR, clean):
         return move_to_other_monitor()
-    match = re.fullmatch(r"move(?: (?:the |my )?(?:mouse|cursor|curor|curser))?(?: to the)? (up|down|left|right)", clean)
-    if not match:
+    found = MOVE_RE.fullmatch(clean)
+    if not found:
         return None
     if sys.platform != "win32":
         return "Couldn't move: that only works on Windows."
     import ctypes
-    x, y = {"up": (0, -150), "down": (0, 150), "left": (-150, 0), "right": (150, 0)}[match.group(1)]
-    ctypes.windll.user32.mouse_event(0x0001, x, y, 0, 0)
-    return f"Moved {match.group(1)}."
+    from ctypes import byref, wintypes
+    user32 = ctypes.windll.user32
+    way = found.group("way")
+    size = found.group("size1") or found.group("size2") or ""
+    if found.group("action") == "scroll":
+        if way not in ("up", "down"):
+            return "Couldn't scroll that way."
+        notches = amount_for(size, 1, 3, 10, 30)  # Each wheel notch is 120 units
+        user32.mouse_event(0x0800, 0, 0, 120 * notches * (1 if way == "up" else -1), 0)
+        return f"Scrolled {way}."
+    pixels = amount_for(size, 40, 150, 400, 2000)
+    point = wintypes.POINT()
+    user32.GetCursorPos(byref(point))
+    user32.SetCursorPos(*offset_point((point.x, point.y), way, pixels))
+    return f"Moved {way} {pixels}px."
 
 
 def split_steps(text):
@@ -454,9 +802,12 @@ def split_steps(text):
                         text.lower().strip(" .!?"))
     if trip:  # "move from the red box to the blue circle" is two moves
         return [f"move to {trip.group(1)}", f"move to {trip.group(2)}"]
+    text = re.sub(r"\bafter that\b", "then", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:press|tap)\b", "click", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bgo to\b", "move to", text, flags=re.IGNORECASE)
     parts = re.split(r"\s*(?:,|\band then\b|\bthen\b|\band\b)\s*", text.lower().strip(" .!?"))
     steps = [part.strip(" .") for part in parts if part.strip(" .")]
-    verbs = r"(?:please )?(open|launch|start|click|double click|right click|move)\b.*"
+    verbs = r"(?:please )?(open|launch|start|click|double click|right click|move|scroll|turn|pause|play|resume|mute|unmute|volume|skip|next|set)\b.*"
     if steps and all(re.fullmatch(verbs, step) for step in steps):
         return steps
     return [text]
@@ -488,7 +839,7 @@ def custom_app(name):
     apps = dict(data.get("apps", {}))
     if data.get("minecraft_path"):  # Saved with the older Minecraft button
         apps.setdefault("minecraft", data["minecraft_path"])
-    wanted = name.replace(" ", "")
+    wanted = re.sub(r"^(?:my|the) ", "", name).replace(" ", "")
     for saved_name, path in apps.items():
         short = saved_name.replace(" ", "")
         if wanted in (short, short + "launcher") and Path(path).is_file():
@@ -507,6 +858,9 @@ def do_task(text):
         except Exception as error:
             print(f"Vision error: {error}")
             return "Couldn't look at the screen."
+    volume = re.fullmatch(VOLUME_PATTERN, clean)
+    if volume:
+        return set_volume(int(volume.group(1)))
     clicked = move_by(clean) or do_click(clean)
     if clicked:
         return clicked
@@ -782,6 +1136,36 @@ def play_bloop():
         pass
 
 
+MOOD_COLORS = {"thinking": "#7CC4FF", "answer": "#8BE28B", "error": "#FF7A7A"}
+ERROR_STARTS = ("Couldn't", "Only ", "Groq", "No Groq", "Hit ", "I couldn't", "Didn't")
+BUBBLE_LEFT = 72  # Room on the left for the round avatar
+
+
+def mood_for_text(text):
+    """Pick the bubble color from what it's about to say."""
+    return "error" if text.startswith(ERROR_STARTS) else "answer"
+
+
+def bubble_box(label_w, label_h, window_h, pad_x=16, pad_y=12):
+    """Where the speech bubble goes and how big it is, sized to its text."""
+    width, height = label_w + 2 * pad_x, label_h + 2 * pad_y
+    return BUBBLE_LEFT, (window_h - height) // 2, width, height
+
+
+def rounded_points(x1, y1, x2, y2, r):
+    """Corner points for a smooth rounded rectangle."""
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+MOOD_BADGES = {"listening": "\u2022", "thinking": "\u2026", "answer": "\u2713", "error": "!"}
+
+
+def ring_radius(step):
+    """The avatar's outer ring breathes in and out between about 23 and 29 px."""
+    return 26 + 3 * math.sin(step * 0.15)
+
+
 def create_bubble_window(root):
     """Create the small round yellow bubble + live words/answer box in the bottom-right."""
     bubble_size = 80
@@ -816,9 +1200,9 @@ def create_bubble_window(root):
     )
     circle_canvas.pack(side="right", anchor="s", padx=(8, 4), pady=8)
     body = circle_canvas.create_polygon(0, 0, 0, 0, 0, 0, smooth=True,
-                                        fill=ACCENT_COLOR, outline="#FFF3A3", width=2)
-    shine = circle_canvas.create_oval(22, 18, 38, 28, fill="#FFF9D1", outline="")
-    drop = circle_canvas.create_oval(52, 52, 58, 58, fill="#FFF3A3", outline="")
+                                        fill=ACCENT_COLOR, outline=LIGHT_COLOR, width=2)
+    shine = circle_canvas.create_oval(22, 18, 38, 28, fill=PALE_COLOR, outline="")
+    drop = circle_canvas.create_oval(52, 52, 58, 58, fill=LIGHT_COLOR, outline="")
     circle_canvas.create_text(40, 40, text="T", fill=BUTTON_TEXT, font=("Segoe UI", 22, "bold"))
 
     def wobble(step=0):
@@ -854,9 +1238,15 @@ def create_bubble_window(root):
     )
     caption_label.pack(side="right", anchor="s", pady=16)
 
+    def set_mood(mood):
+        """Listening is yellow (follows your color), thinking blue, answers green, problems red."""
+        color = ACCENT_COLOR if mood == "listening" else MOOD_COLORS.get(mood, ACCENT_COLOR)
+        circle_canvas.itemconfigure(body, fill=color)
+        caption_label.configure(highlightbackground=color)
+
     make_window_no_activate(bubble_win)
     bubble_win.withdraw()
-    return bubble_win, caption_text
+    return bubble_win, caption_text, set_mood
 
 
 def load_vosk_model():
@@ -882,10 +1272,14 @@ def listen_for_wake_word(event_queue, stop_event):
         device_info = sd.query_devices(None, "input")
         sample_rate = int(device_info["default_samplerate"])
         recognizer = KaldiRecognizer(model, sample_rate)
+        if SPEAKER_MODEL_DIR.is_dir():
+            from vosk import SpkModel
+            recognizer.SetSpkModel(SpkModel(str(SPEAKER_MODEL_DIR)))
+        voice_samples = []
 
         with sd.RawInputStream(
             samplerate=sample_rate,
-            blocksize=8000,
+            blocksize=4000,
             dtype="int16",
             channels=1,
             callback=audio_callback,
@@ -900,11 +1294,15 @@ def listen_for_wake_word(event_queue, stop_event):
             last_wake_time = 0.0
             last_speech_time = 0.0
             last_heard = ""
-            utterance = collections.deque(maxlen=120)  # Audio of the current sentence
+            utterance = collections.deque(maxlen=240)  # Audio of the current sentence
+
+            pending_words, pending_audio = [], []  # Command still being spoken
+            pending_start = pending_time = 0.0
+            last_partial = ""
 
             while not stop_event.is_set():
                 try:
-                    data = audio_queue.get(timeout=0.2)
+                    data = audio_queue.get(timeout=0.05)
                     has_audio = True
                 except queue.Empty:
                     has_audio = False
@@ -915,12 +1313,25 @@ def listen_for_wake_word(event_queue, stop_event):
                     SLEEP_REQUEST.clear()
                     mode = "sleeping"
                     last_heard = ""
+                    pending_words, pending_audio = [], []
+
+                unfinished = " ".join(pending_words).endswith((" and", " then", " to", " the", " on", " at", " a", " my", " says"))
+                if pending_words and (now - pending_time >= PAUSE_SECONDS * (2 if unfinished else 1) or now - pending_start >= 18):
+                    command = better_command(pending_audio, sample_rate, " ".join(pending_words))
+                    pending_words, pending_audio = [], []
+                    last_speech_time = last_wake_time = now
+                    last_speech_time += FOLLOW_UP_SECONDS - SILENCE_TIMEOUT_SECONDS
+                    last_heard = ""
+                    recognizer.Reset()
+                    utterance.clear()
+                    event_queue.put(("ask_ai", command))
 
                 if has_audio:
                     utterance.append(data)
                     if recognizer.AcceptWaveform(data):
                         is_final = True
-                        heard = json.loads(recognizer.Result()).get("text", "").strip()
+                        result_data = json.loads(recognizer.Result())
+                        heard = result_data.get("text", "").strip()
                         heard = re.sub(r"\boh?\s?been\b", "open", heard)  # Common mishearing
                         sentence = list(utterance)
                         utterance.clear()
@@ -931,6 +1342,30 @@ def listen_for_wake_word(event_queue, stop_event):
                             .get("partial", "")
                             .strip()
                         )
+
+                    if pending_words and not is_final and heard and heard != last_partial:
+                        pending_time = now  # Still talking
+                    last_partial = "" if is_final else heard
+
+                    if TEACH_VOICE.is_set():
+                        if is_final and result_data.get("spk") and len(heard.split()) >= 3:
+                            voice_samples.append(result_data["spk"])
+                            message = f"Got {len(voice_samples)} of 5. Say another sentence."
+                            if len(voice_samples) == 5:
+                                average = [sum(v) / 5 for v in zip(*voice_samples)]
+                                save_setting("voiceprint", average)
+                                voice_samples.clear()
+                                TEACH_VOICE.clear()
+                                message = "Got your voice!"
+                            event_queue.put(("task_done", message))
+                        continue  # No commands while learning
+
+                    if load_settings().get("voice_lock"):
+                        if not is_final:
+                            continue  # Wait for the whole sentence so we can check the voice
+                        if heard and not is_stop_phrase(heard) and not is_my_voice(result_data.get("spk")):
+                            print("Ignored: didn't sound like you.")
+                            continue
 
                     if heard and is_final:
                         print(f"Heard: {heard}")  # Shows in the terminal for troubleshooting
@@ -963,35 +1398,33 @@ def listen_for_wake_word(event_queue, stop_event):
 
                                 # If the full utterance already ended with a question, ask AI.
                                 if is_final and command:
-                                    recognizer.Reset()
-                                    last_speech_time = now + FOLLOW_UP_SECONDS - SILENCE_TIMEOUT_SECONDS
-                                    last_heard = ""
-                                    last_wake_time = now
-                                    command = better_command(sentence, sample_rate, command)
-                                    event_queue.put(("ask_ai", command))
+                                    pending_words, pending_audio = [command], sentence
+                                    pending_start = pending_time = now
                         else:
                             # Already showing the bubble — capture the question or command.
                             command = extract_command_after_wake(heard)
                             if is_final:
                                 if command in ("the", "a", "huh"):
                                     continue  # Usually just background noise
-                                if command:
+                                if command and is_stop_phrase(command):
                                     recognizer.Reset()
-                                    if is_stop_phrase(command):
-                                        mode = "sleeping"
-                                    else:
-                                        command = better_command(sentence, sample_rate, command)
-                                    last_speech_time = now + FOLLOW_UP_SECONDS - SILENCE_TIMEOUT_SECONDS
-                                    last_heard = ""
-                                    last_wake_time = now
+                                    mode = "sleeping"
+                                    pending_words, pending_audio = [], []
                                     event_queue.put(("ask_ai", command))
+                                elif command:
+                                    if not pending_words:
+                                        pending_start = now
+                                    pending_words.append(command)
+                                    pending_audio.extend(sentence)
+                                    pending_time = last_speech_time = now
+                                    event_queue.put(("bubble_text", " ".join(pending_words)))
                             elif command and command != last_heard:
                                 last_heard = command
                                 last_speech_time = now
                                 event_queue.put(("bubble_text", command))
 
                 # Close the bubble after 8 seconds of silence.
-                if mode == "active" and now - last_speech_time >= SILENCE_TIMEOUT_SECONDS:
+                if mode == "active" and not pending_words and now - last_speech_time >= SILENCE_TIMEOUT_SECONDS:
                     recognizer.Reset()
                     mode = "sleeping"
                     last_heard = ""
@@ -1001,9 +1434,15 @@ def listen_for_wake_word(event_queue, stop_event):
 
 
 def main():
+    if sys.platform == "win32":  # So screen scaling doesn't throw off the cursor
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    saved_color = load_settings().get("color")
+    if saved_color:
+        set_accent(saved_color)
     window = tk.Tk()
     window.title("Travis")
-    window.geometry("340x240")
+    window.geometry("340x180")
     window.resizable(False, False)
     window.configure(bg=BG_COLOR)
 
@@ -1018,7 +1457,7 @@ def main():
     ai_request_id = 0
     off_topic_count = 0
 
-    bubble_win, bubble_caption = create_bubble_window(window)
+    bubble_win, bubble_caption, set_mood = create_bubble_window(window)
 
     def cancel_bubble_hide():
         nonlocal bubble_hide_job
@@ -1029,6 +1468,7 @@ def main():
     def show_bubble(text=""):
         cancel_bubble_hide()
         bubble_caption.set(text if text else "Listening...")
+        set_mood("listening")
         play_bloop()
         show_without_focus(bubble_win)
 
@@ -1040,10 +1480,12 @@ def main():
         nonlocal bubble_hide_job
         cancel_bubble_hide()
         bubble_caption.set(text)
+        set_mood(mood_for_text(text))
         show_without_focus(bubble_win)
         bubble_hide_job = window.after(ANSWER_DISPLAY_MS, end_chat)
 
     def ask_ai_in_background(question):
+        set_mood("thinking")
         """Query Groq on a helper thread so the window stays responsive."""
         nonlocal ai_request_id
         ai_request_id += 1
@@ -1078,6 +1520,7 @@ def main():
         SLEEP_REQUEST.set()  # Don't pick up stray talk while typing
         ai_request_id += 1
         bubble_caption.set("Type below, then press Enter")
+        set_mood("listening")
 
         # The bubble never takes keyboard focus, so typing needs its own small box.
         type_win = tk.Toplevel(window)
@@ -1126,13 +1569,31 @@ def main():
         SLEEP_REQUEST.set()
         hide_bubble()
 
+    last_steps = []
+    repeating = False
+
+    def remember(steps):
+        """Save the command, so "again" and follow-ups like "now lower it" make sense."""
+        last_steps[:] = steps
+        chat_history.append({"role": "user", "content": ", ".join(steps)})
+        chat_history.append({"role": "assistant", "content": "CMD: " + ", ".join(steps)})
+        del chat_history[:-MAX_HISTORY_MESSAGES]
+
+    def finish_command(result):
+        """Show what happened, then close (right away after a repeat)."""
+        nonlocal repeating, off_topic_count
+        show_answer_in_bubble(result)
+        close_after(1500 if repeating else AFTER_COMMAND_MS)
+        repeating = False
+        off_topic_count = 1  # Unrelated talk after a command ends the chat
+
     def run_steps(steps):
         """Do the steps in order on a helper thread, with the bubble out of the way."""
         CANCEL_TASK.clear()
         hide_bubble()
 
         def worker():
-            time.sleep(0.2)
+            time.sleep(0.1)
             result = "Done."
             for step in steps:
                 if CANCEL_TASK.is_set():
@@ -1141,22 +1602,18 @@ def main():
                 result = do_task(step) or f"Couldn't understand: {step}"
                 if result.startswith("Couldn't") or result.startswith("I couldn't"):
                     break
-                time.sleep(0.6)
+                time.sleep(0.15)
             event_queue.put(("task_done", result))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def show_full_window(message=None):
-        """Show the full Travis window and hide the floating bubble."""
+        """Open the Settings screen and hide the floating bubble."""
         SLEEP_REQUEST.set()
         hide_bubble()
         if message:
             status_text.set(message)
-        window.deiconify()
-        window.lift()
-        window.attributes("-topmost", True)
-        window.after(200, lambda: window.attributes("-topmost", False))
-        window.focus_force()
+        open_settings()
 
     def hide_full_window():
         """Hide Travis back to sleep if voice listening is active; otherwise quit."""
@@ -1172,51 +1629,54 @@ def main():
         hide_bubble()
         window.destroy()
 
-    def on_open_stream():
-        choice = load_settings().get("stream_choice", "Streamlabs")
-
-        if choice in STREAM_SITES:
-            webbrowser.open(STREAM_SITES[choice])
-            status_text.set(f"Opening {choice}...")
-            return
-
-        app_path = find_stream_app(choice) or ask_user_for_app(window, choice)
-        if app_path is None:
-            status_text.set("No app selected.")
-            return
-
-        try:
-            launch_app(app_path)
-            save_setting(path_key(choice), str(app_path))
-        except OSError as error:
-            messagebox.showerror("Travis", f"Problem with {app_path}:\n{error}", parent=window)
-            return
-
-        status_text.set(f"Opening {app_path.name}...")
+    settings_panel = None
 
     def open_settings():
-        panel = tk.Toplevel(window)
+        nonlocal settings_panel
+        if settings_panel is not None and settings_panel.winfo_exists():
+            settings_panel.lift()
+            settings_panel.focus_force()
+            return
+        panel = settings_panel = tk.Toplevel(window)
+        panel.attributes("-topmost", True)
+        panel.after(300, lambda: panel.winfo_exists() and panel.attributes("-topmost", False))
+        panel.after(50, lambda: panel.winfo_exists() and panel.focus_force())
         panel.title("Travis Settings")
         panel.configure(bg=BG_COLOR, padx=30, pady=16)
         panel.resizable(False, False)
-        picked = tk.StringVar(value=load_settings().get("stream_choice", "Streamlabs"))
+        tk.Label(panel, text="Travis's color (click the wheel)", bg=BG_COLOR,
+                 fg=ACCENT_COLOR, font=("Segoe UI", 10, "bold")).pack()
+        radius = 60
+        picture = tk.PhotoImage(width=radius * 2, height=radius * 2)
+        for y in range(radius * 2):
+            for x in range(radius * 2):
+                color = wheel_color(x, y, radius)
+                if color:
+                    picture.put(color, (x, y))
+        wheel = tk.Canvas(panel, width=radius * 2, height=radius * 2, bg=BG_COLOR,
+                          highlightthickness=0, cursor="hand2")
+        wheel.create_image(0, 0, image=picture, anchor="nw")
+        wheel.picture = picture  # Keeps the image from disappearing
+        wheel.pack(pady=(6, 0))
 
-        tk.Label(panel, text="Open Stream goes to:", bg=BG_COLOR, fg=ACCENT_COLOR,
-                 font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        for name in STREAM_APPS + list(STREAM_SITES):
-            tk.Radiobutton(panel, text=name, value=name, variable=picked,
-                           bg=BG_COLOR, fg=STATUS_COLOR, selectcolor=BG_COLOR,
-                           activebackground=BG_COLOR,
-                           activeforeground=ACCENT_COLOR).pack(anchor="w")
+        def pick_color(event):
+            color = wheel_color(event.x, event.y, radius)
+            if color:
+                colors = set_accent(color)
+                repaint(window, colors)  # Includes the bubble and this screen
+                save_setting("color", color)
 
-        def change_location():
-            choice = picked.get()
-            if choice in STREAM_SITES:
-                messagebox.showinfo("Travis", f"{choice} opens in your browser.", parent=panel)
-                return
-            app_path = ask_user_for_app(panel, choice)
-            if app_path:
-                save_setting(path_key(choice), str(app_path))
+        wheel.bind("<Button-1>", pick_color)
+
+        def default_color():
+            repaint(window, set_accent("#FFD60A"))  # The original yellow
+            save_setting("color", "#FFD60A")
+
+        tk.Button(panel, text="Default Color", command=default_color, bg=ACCENT_COLOR,
+                  fg=BUTTON_TEXT, activebackground=ACCENT_PRESSED, relief="flat",
+                  width=20).pack(pady=(8, 0))
+        tk.Label(panel, textvariable=status_text, bg=BG_COLOR, fg=STATUS_COLOR,
+                 wraplength=260).pack(pady=(8, 0))
 
         tk.Label(panel, text="Groq key (blank = keep current):", bg=BG_COLOR,
                  fg=ACCENT_COLOR, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(12, 2))
@@ -1238,6 +1698,75 @@ def main():
         tk.Button(panel, text="Add custom app", command=add_app, bg=ACCENT_COLOR,
                   fg=BUTTON_TEXT, relief="flat", width=20).pack(pady=(8, 0))
 
+        def add_fix():
+            wrong = simpledialog.askstring("Travis", "When he hears:", parent=panel)
+            if not wrong or not wrong.strip():
+                return
+            right = simpledialog.askstring("Travis", "Change it to:", parent=panel)
+            if right and right.strip():
+                fixes = load_settings().get("fixes", {})
+                fixes[wrong.strip().lower()] = right.strip().lower()
+                save_setting("fixes", fixes)
+
+        tk.Label(panel, text="Mic (restart Travis after changing)", bg=BG_COLOR,
+                 fg=ACCENT_COLOR, font=("Segoe UI", 10, "bold")).pack(pady=(10, 2))
+        mic = tk.StringVar(value=load_settings().get("mic") or "Windows default")
+        choices = ["Windows default"] + list_mics()
+        tk.OptionMenu(panel, mic, *choices,
+                      command=lambda name: save_setting(
+                          "mic", "" if name == "Windows default" else name)).pack(fill="x")
+
+        locked = tk.BooleanVar(value=bool(load_settings().get("voice_lock")))
+
+        def toggle_lock():
+            if locked.get() and not (SPEAKER_MODEL_DIR.is_dir() and load_settings().get("voiceprint")):
+                locked.set(False)
+                messagebox.showinfo("Travis", "First add the spk-model folder, restart me, "
+                                    "and click Teach my voice.", parent=panel)
+            save_setting("voice_lock", locked.get())
+
+        def teach_voice():
+            if not (voice_active and SPEAKER_MODEL_DIR.is_dir()):
+                messagebox.showinfo("Travis", "I need my mic on and the spk-model folder "
+                                    "next to me (then restart).", parent=panel)
+                return
+            TEACH_VOICE.set()
+            messagebox.showinfo("Travis", "Click OK, then say 5 full sentences, "
+                                "pausing after each one.", parent=panel)
+
+        def get_voice_model():
+            if SPEAKER_MODEL_DIR.is_dir():
+                messagebox.showinfo("Travis", "You already have it.", parent=panel)
+                return
+            status_text.set("Downloading voice model...")
+
+            def worker():
+                try:
+                    download_voice_model()
+                    result = "Downloaded! Restart me, then click Teach my voice."
+                except (OSError, ValueError, zipfile.BadZipFile) as error:
+                    print(f"Download error: {error}")
+                    result = "Couldn't download the voice model."
+                event_queue.put(("model_done", result))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        tk.Button(panel, text="Download voice model", command=get_voice_model, bg=ACCENT_COLOR,
+                  fg=BUTTON_TEXT, activebackground=ACCENT_PRESSED, relief="flat",
+                  width=20).pack(pady=(10, 0))
+        tk.Checkbutton(panel, text="Only answer my voice", variable=locked, command=toggle_lock,
+                       bg=BG_COLOR, fg=ACCENT_COLOR, selectcolor=BG_COLOR,
+                       activebackground=BG_COLOR, activeforeground=ACCENT_COLOR).pack(pady=(10, 0))
+        tk.Button(panel, text="Teach my voice", command=teach_voice, bg=ACCENT_COLOR,
+                  fg=BUTTON_TEXT, activebackground=ACCENT_PRESSED, relief="flat",
+                  width=20).pack(pady=(4, 0))
+
+        level = tk.Scale(panel, from_=0, to=100, orient="horizontal", label="Computer volume",
+                         bg=BG_COLOR, fg=ACCENT_COLOR, highlightthickness=0)
+        level.set(50)
+        level.pack(fill="x", pady=(10, 0))
+        level.bind("<ButtonRelease-1>", lambda event: status_text.set(set_volume(level.get())))
+
         def save_and_close():
             new_key = key_box.get().strip()
             if new_key:
@@ -1246,17 +1775,37 @@ def main():
                 except OSError as error:
                     messagebox.showerror("Travis", f"Couldn't save key:\n{error}", parent=panel)
                     return
-            save_setting("stream_choice", picked.get())
-            status_text.set(f"Stream set to {picked.get()}.")
+            status_text.set("Settings saved.")
             panel.destroy()
 
-        for label, action in (("Change app location", change_location), ("Save", save_and_close)):
+        for label, action in (("Add auto-correct", add_fix), ("Save", save_and_close)):
             tk.Button(panel, text=label, command=action, bg=ACCENT_COLOR, fg=BUTTON_TEXT,
                       activebackground=ACCENT_PRESSED, relief="flat", width=20).pack(pady=(8, 0))
+        def confirm_quit():
+            if messagebox.askyesno("Quit Travis?",
+                                   "Are you sure? He'll stop listening until you open him again.",
+                                   icon="warning", default="no", parent=panel):
+                quit_app()
+
+        def restart_travis():
+            try:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve())], cwd=str(SCRIPT_DIR))
+            except OSError as error:
+                messagebox.showerror("Travis", f"Couldn't restart:\n{error}", parent=panel)
+                return
+            quit_app()
+
+        tk.Button(panel, text="Restart Travis", command=restart_travis, bg="#6C6C6C", fg="#FFFFFF",
+                  activebackground="#555555", activeforeground="#FFFFFF",
+                  relief="flat", width=20).pack(pady=(14, 0))
+
+        tk.Button(panel, text="Quit Travis", command=confirm_quit, bg="#D62828", fg="#FFFFFF",
+                  activebackground="#A61B1B", activeforeground="#FFFFFF",
+                  relief="flat", width=20).pack(pady=(14, 0))
 
     def check_voice_events():
         """Safely handle events sent from the background voice and AI threads."""
-        nonlocal voice_active, ai_request_id, bubble_hide_job, off_topic_count
+        nonlocal voice_active, ai_request_id, bubble_hide_job, off_topic_count, repeating
         try:
             while True:
                 event, payload = event_queue.get_nowait()
@@ -1274,6 +1823,7 @@ def main():
                         close_after(QUIET_CLOSE_MS)
                     bubble_caption.set(payload)
                 elif event in ("ask_ai", "dismiss"):
+                    payload = apply_fixes(payload)
                     if event == "dismiss" or is_stop_phrase(payload):
                         SLEEP_REQUEST.set()
                         CANCEL_TASK.set()
@@ -1287,24 +1837,29 @@ def main():
                     ):
                         ai_request_id += 1
                         show_full_window("Opened.")
-                    elif is_open_stream_phrase(payload):
-                        show_answer_in_bubble("Opening ur stream...")
-                        on_open_stream()
                     else:
                         ai_request_id += 1
                         command = clean_command(payload)
+                        if last_steps and re.fullmatch(AGAIN_PATTERN, command.lower().strip(" .!?,")):
+                            repeating = True
+                            run_steps(list(last_steps))
+                            continue
                         steps = split_steps(command)
                         if (len(steps) > 1 or re.fullmatch(CLICK_PATTERN, command.lower().strip(" .!?,"))
                                 or re.fullmatch(LOOK_PATTERN, command.lower().strip(" .!?,"))):
+                            remember(steps)
                             run_steps(steps)
                             continue
                         result = do_task(command)
                         if result:
-                            show_answer_in_bubble(result)
+                            remember(steps)
+                            finish_command(result)
                         else:
                             ask_ai_in_background(payload)
+                elif event == "model_done":
+                    status_text.set(payload)
                 elif event == "task_done":
-                    show_answer_in_bubble(payload)
+                    finish_command(payload)
                 elif event == "ai_reply":
                     req_id, question, reply, ok = payload
                     if req_id != ai_request_id:
@@ -1321,7 +1876,8 @@ def main():
                     off_topic_count = 0
                     if ok and reply.upper().startswith("CMD:"):
                         print(f"AI picked: {reply}")
-                        run_steps(split_steps(reply[4:].strip()))
+                        remember(split_steps(reply[4:].strip()))
+                        run_steps(list(last_steps))
                         continue
                     if ok:
                         chat_history.append({"role": "user", "content": question})
@@ -1342,7 +1898,7 @@ def main():
             pass
 
         if not stop_event.is_set():
-            window.after(120, check_voice_events)
+            window.after(40, check_voice_events)
 
     accent_bar = tk.Frame(window, bg=ACCENT_COLOR, height=4)
     accent_bar.pack(fill="x")
@@ -1356,27 +1912,6 @@ def main():
     )
     title_label.pack(pady=(22, 14))
 
-    open_button = tk.Button(
-        window,
-        text="Open Stream",
-        font=("Segoe UI", 12, "bold"),
-        width=16,
-        height=2,
-        bg=ACCENT_COLOR,
-        fg=BUTTON_TEXT,
-        activebackground=ACCENT_PRESSED,
-        activeforeground=BUTTON_TEXT,
-        relief="flat",
-        bd=0,
-        highlightthickness=0,
-        cursor="hand2",
-        command=on_open_stream,
-    )
-    open_button.pack()
-
-    tk.Button(window, text="Settings", command=open_settings, bg=BG_COLOR,
-              fg=ACCENT_COLOR, activebackground=BG_COLOR, activeforeground=ACCENT_COLOR,
-              relief="flat", bd=0, cursor="hand2").pack(pady=(8, 0))
 
     status_label = tk.Label(
         window,
@@ -1394,6 +1929,7 @@ def main():
     if VOICE_LIBS_AVAILABLE:
         # Keep the full window hidden until the user says "open Travis".
         window.withdraw()
+        use_saved_mic()
         listener_thread = threading.Thread(
             target=listen_for_wake_word,
             args=(event_queue, stop_event),
